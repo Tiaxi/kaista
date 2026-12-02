@@ -29,14 +29,14 @@ pub enum Theme {
 }
 
 pub const LAYOUTS: [(Layout, &str); 3] = [
-    (Layout::Overlap, "Download and upload in one graph"),
-    (Layout::Stacked, "Stacked (total height = down + up)"),
-    (Layout::Split, "Two graphs (download up, upload down)"),
+    (Layout::Overlap, "One graph, overlapping"),
+    (Layout::Stacked, "One graph, stacked (height = total)"),
+    (Layout::Split, "Two graphs, download above upload"),
 ];
 pub const STYLES: [(Style, &str); 3] = [
-    (Style::Area, "Filled curves"),
+    (Style::Area, "Filled"),
     (Style::Line, "Lines"),
-    (Style::Bars, "Bars (10 s each)"),
+    (Style::Bars, "Bars (10 s average)"),
 ];
 pub const THEMES: [(Theme, &str); 3] = [
     (Theme::Auto, "Follow Windows"),

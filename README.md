@@ -15,9 +15,11 @@ Windows 11 may hide the icon under `^`. Drag it onto the taskbar to keep it visi
 
 ## Use
 
-- **Left-click** the tray icon to show or hide the graph. Drag the graph to move it and drag its edges to resize it.
-- **Right-click** the icon or the graph to open options for layout, style, scale, grid, colors,
-  transparency, always on top, click-through, theme, text size and units.
+- **Left-click** the tray icon to show or hide the graph. If the graph is covered or on another
+  virtual desktop, the click brings it to the front instead. The graph is also in Alt+Tab.
+- Drag the graph to move it and drag its edges to resize it.
+- **Right-click** the icon or the graph → *Settings* for layout, style, scale, grid, colors,
+  transparency, always on top, click-through, theme, text size and units. Changes apply immediately.
 
 Settings are stored in `HKCU\Software\Kaista`. To uninstall, untick *Start with Windows*, exit, and delete the exe.
 
@@ -30,7 +32,8 @@ cargo build --release          # target/x86_64-pc-windows-gnu/release/kaista.exe
 ```
 
 `cargo build --features snapshot` builds a version that renders every graph style to a BMP when run with
-`KAISTA_SNAPSHOT=<file>`, so you can check the look without Windows. `cargo build --example ifdump` lists the network adapters Windows reports.
+`KAISTA_SNAPSHOT=<file>`, or the settings window with `KAISTA_SNAPSHOT_SETTINGS=<file>`, so you can check
+the look under Wine. `cargo build --example ifdump` lists the network adapters Windows reports.
 
 ## Release
 
