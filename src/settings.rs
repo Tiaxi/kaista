@@ -269,10 +269,10 @@ pub fn repair_autostart(elevated: bool) {
         Autostart::Admin if elevated => {
             create_task();
         }
-        Autostart::On => {
-            if !autostart_value().is_some_and(|v| v.eq_ignore_ascii_case(&run_command())) {
-                set_run_entry(true);
-            }
+        Autostart::On
+            if !autostart_value().is_some_and(|v| v.eq_ignore_ascii_case(&run_command())) =>
+        {
+            set_run_entry(true);
         }
         _ => {}
     }
