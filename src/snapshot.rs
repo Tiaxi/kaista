@@ -172,6 +172,24 @@ pub unsafe fn settings(file: &str) {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    // Real app state, so the interface list shows this machine's interfaces.
+    crate::APP.with(|a| {
+        *a.borrow_mut() = Some(crate::App {
+            counters: crate::net::Counters::new(),
+            choices: crate::net::Choices::new(),
+            history: VecDeque::new(),
+            ticks: 0,
+            last: std::time::Instant::now(),
+            total: (0, 0),
+            opts: Options::default(),
+            tray_icon: null_mut(),
+            custom_colors: [0; 16],
+            show_apps: false,
+            apps: Apps::new(),
+        })
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    crate::with_app(|a| a.counters.poll(&a.choices));
     crate::settings_window::open(null_mut());
     let dlg = GetForegroundWindow();
     let mut msg: MSG = zeroed();

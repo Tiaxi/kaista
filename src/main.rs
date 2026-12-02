@@ -61,6 +61,8 @@ static SKIP_TRAY_UP: AtomicBool = AtomicBool::new(false);
 
 struct App {
     counters: net::Counters,
+    /// Which interfaces the user chose to count or not.
+    choices: net::Choices,
     history: VecDeque<Sample>,
     ticks: u64,
     last: Instant,
@@ -177,6 +179,7 @@ fn main() {
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 counters: net::Counters::new(),
+                choices: net::load_choices(),
                 history,
                 ticks: 0,
                 last: Instant::now(),
@@ -380,7 +383,7 @@ unsafe fn tick(hwnd: HWND) {
         let now = Instant::now();
         let dt = now.duration_since(a.last).as_secs_f64().max(0.001);
         a.last = now;
-        let (rx, tx) = a.counters.poll();
+        let (rx, tx) = a.counters.poll(&a.choices);
         a.total.0 += rx;
         a.total.1 += tx;
         let sample = (rx as f64 / dt, tx as f64 / dt);
@@ -413,7 +416,27 @@ unsafe fn tick(hwnd: HWND) {
         if IsWindowVisible(hwnd) != 0 {
             InvalidateRect(hwnd, null(), 0);
         }
+        settings_window::update_interfaces();
     }
+}
+
+/// Counts an interface or not, as the user ticked it in the settings.
+fn set_interface_counted(id: &str, counted: bool) {
+    with_app(|a| {
+        let auto = a
+            .counters
+            .interfaces
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.auto);
+        // Only differences from the default are kept, so they survive better defaults later.
+        if auto == Some(counted) {
+            a.choices.remove(id);
+        } else {
+            a.choices.insert(id.to_string(), counted);
+        }
+        net::save_choices(&a.choices);
+    });
 }
 
 unsafe fn show_graph(hwnd: HWND) {

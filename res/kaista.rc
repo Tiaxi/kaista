@@ -1,5 +1,6 @@
 // Resources compiled into kaista.exe by build.rs. Control ids must match src/settings_window.rs.
 #include <winresrc.h>
+#include <commctrl.h>
 
 1 ICON "kaista.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "kaista.manifest"
@@ -25,10 +26,11 @@ CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "kaista.manifest"
 #define IDC_BITS           1030
 #define IDC_AUTOSTART      1031
 #define IDC_AUTOSTART_ADMIN 1032
+#define IDC_INTERFACES     1040
 
 #define DROPDOWN CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 
-IDD_SETTINGS DIALOGEX 0, 0, 481, 210
+IDD_SETTINGS DIALOGEX 0, 0, 481, 313
 STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 EXSTYLE WS_EX_APPWINDOW
 CAPTION "Kaista settings"
@@ -69,5 +71,9 @@ BEGIN
     AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 252, 152, 214, 10
     AUTOCHECKBOX    "As administrator, for per-app speeds", IDC_AUTOSTART_ADMIN, 264, 165, 202, 10
 
-    DEFPUSHBUTTON   "Close", IDOK, 424, 189, 50, 14
+    GROUPBOX        "Network interfaces", -1, 7, 189, 467, 96
+    LTEXT           "Kaista counts the ticked interfaces. VPN adapters (such as Tailscale) are unticked by default, because their traffic also goes through a physical adapter.", -1, 15, 202, 451, 17
+    CONTROL         "", IDC_INTERFACES, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 15, 221, 451, 57
+
+    DEFPUSHBUTTON   "Close", IDOK, 424, 292, 50, 14
 END

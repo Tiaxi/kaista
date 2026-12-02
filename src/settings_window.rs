@@ -1,14 +1,14 @@
 //! The settings window: every option on one page, applied to the graph as soon as it changes.
 //! The layout is the IDD_SETTINGS dialog in res/kaista.rc.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::{CheckDlgButton, IsDlgButtonChecked, BST_CHECKED};
+use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -41,9 +41,14 @@ const IDC_RESET_POSITION: i32 = 1025;
 const IDC_BITS: i32 = 1030;
 const IDC_AUTOSTART: i32 = 1031;
 const IDC_AUTOSTART_ADMIN: i32 = 1032;
+const IDC_INTERFACES: i32 = 1040;
 
 thread_local! {
     static DIALOG: Cell<HWND> = const { Cell::new(null_mut()) };
+    /// Interface ids in list order.
+    static INTERFACE_IDS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Set while the list is filled from code, so those check changes aren't taken as the user's.
+    static FILLING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Opens the settings window for the graph window `graph`, or brings it to the front.
@@ -56,6 +61,11 @@ pub unsafe fn open(graph: HWND) {
         SetForegroundWindow(existing);
         return;
     }
+    let icc = INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_LISTVIEW_CLASSES,
+    };
+    InitCommonControlsEx(&icc);
     let dlg = CreateDialogParamW(
         GetModuleHandleW(null()),
         IDD_SETTINGS as *const u16,
@@ -76,6 +86,126 @@ pub unsafe fn open(graph: HWND) {
 pub unsafe fn translate(msg: &MSG) -> bool {
     let dlg = DIALOG.get();
     !dlg.is_null() && IsDialogMessageW(dlg, msg) != 0
+}
+
+struct InterfaceRow {
+    id: String,
+    name: String,
+    description: String,
+    counted: bool,
+    /// Bytes/s (down, up).
+    rate: (f64, f64),
+}
+
+/// Shows the network interfaces and their current speeds in the list, if the window is open.
+pub unsafe fn update_interfaces() {
+    let dlg = DIALOG.get();
+    if !dlg.is_null() {
+        show_interfaces(dlg);
+    }
+}
+
+unsafe fn show_interfaces(dlg: HWND) {
+    let Some((rows, bits)) = crate::with_app(|a| {
+        let rows: Vec<InterfaceRow> = a
+            .counters
+            .interfaces
+            .iter()
+            .map(|i| InterfaceRow {
+                id: i.id.clone(),
+                name: i.name.clone(),
+                description: i.description.clone(),
+                counted: i.counted,
+                rate: (i.delta.0 as f64, i.delta.1 as f64),
+            })
+            .collect();
+        (rows, a.opts.bits)
+    }) else {
+        return;
+    };
+    let list = GetDlgItem(dlg, IDC_INTERFACES);
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let same = INTERFACE_IDS.with_borrow(|old| *old == ids);
+    FILLING.set(true);
+    if !same {
+        SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+        for (i, row) in rows.iter().enumerate() {
+            let name = wide(&row.name);
+            let mut item: LVITEMW = zeroed();
+            item.mask = LVIF_TEXT;
+            item.iItem = i as i32;
+            item.pszText = name.as_ptr() as *mut u16;
+            SendMessageW(list, LVM_INSERTITEMW, 0, &item as *const _ as LPARAM);
+            set_cell(list, i, 1, &row.description);
+        }
+        INTERFACE_IDS.set(ids);
+    }
+    for (i, row) in rows.iter().enumerate() {
+        let mut item: LVITEMW = zeroed();
+        item.stateMask = LVIS_STATEIMAGEMASK;
+        item.state = if row.counted { 2 } else { 1 } << 12;
+        SendMessageW(list, LVM_SETITEMSTATE, i, &item as *const _ as LPARAM);
+        set_cell(list, i, 2, &graph::fmt_rate(row.rate.0, bits));
+        set_cell(list, i, 3, &graph::fmt_rate(row.rate.1, bits));
+    }
+    FILLING.set(false);
+}
+
+unsafe fn set_cell(list: HWND, row: usize, column: i32, text: &str) {
+    let text = wide(text);
+    let mut item: LVITEMW = zeroed();
+    item.iSubItem = column;
+    item.pszText = text.as_ptr() as *mut u16;
+    SendMessageW(list, LVM_SETITEMTEXTW, row, &item as *const _ as LPARAM);
+}
+
+unsafe fn init_interface_list(dlg: HWND) {
+    let list = GetDlgItem(dlg, IDC_INTERFACES);
+    let style = LVS_EX_CHECKBOXES | LVS_EX_FULLROWSELECT;
+    SendMessageW(
+        list,
+        LVM_SETEXTENDEDLISTVIEWSTYLE,
+        style as WPARAM,
+        style as LPARAM,
+    );
+    let mut rc: RECT = zeroed();
+    GetClientRect(list, &mut rc);
+    let width = rc.right - GetSystemMetrics(SM_CXVSCROLL);
+    let columns = [
+        ("Interface", 26),
+        ("Adapter", 42),
+        ("Download", 16),
+        ("Upload", 16),
+    ];
+    for (i, (title, pct)) in columns.iter().enumerate() {
+        let title = wide(title);
+        let mut col: LVCOLUMNW = zeroed();
+        col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
+        col.fmt = if i >= 2 { LVCFMT_RIGHT } else { LVCFMT_LEFT };
+        col.cx = width * pct / 100;
+        col.pszText = title.as_ptr() as *mut u16;
+        SendMessageW(list, LVM_INSERTCOLUMNW, i, &col as *const _ as LPARAM);
+    }
+    INTERFACE_IDS.set(Vec::new());
+    show_interfaces(dlg);
+}
+
+/// The user ticked or unticked an interface.
+unsafe fn interface_changed(lparam: LPARAM) {
+    let hdr = &*(lparam as *const NMHDR);
+    if hdr.idFrom != IDC_INTERFACES as usize || hdr.code != LVN_ITEMCHANGED || FILLING.get() {
+        return;
+    }
+    let change = &*(lparam as *const NMLISTVIEW);
+    let image_changed = (change.uNewState ^ change.uOldState) & LVIS_STATEIMAGEMASK != 0;
+    if change.uChanged & LVIF_STATE == 0 || !image_changed || change.iItem < 0 {
+        return;
+    }
+    let counted = (change.uNewState & LVIS_STATEIMAGEMASK) >> 12 == 2;
+    let id = INTERFACE_IDS.with_borrow(|ids| ids.get(change.iItem as usize).cloned());
+    if let Some(id) = id {
+        crate::set_interface_counted(&id, counted);
+    }
 }
 
 /// Shows settings changed elsewhere (the tray menu) in the window, if it's open.
@@ -287,7 +417,12 @@ unsafe extern "system" fn dialog_proc(
             let o = crate::opts();
             fill(dlg, &o);
             sync(dlg, &o);
+            init_interface_list(dlg);
             1
+        }
+        WM_NOTIFY => {
+            interface_changed(lparam);
+            0
         }
         // The color swatches are empty labels painted in the color they show.
         WM_CTLCOLORSTATIC => {

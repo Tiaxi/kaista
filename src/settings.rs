@@ -42,6 +42,15 @@ fn read_u32(key: &str, name: &str) -> Option<u32> {
     ok.then_some(value)
 }
 
+pub fn get_string(name: &str) -> Option<String> {
+    read_string(KEY, name)
+}
+
+pub fn set_string(name: &str, value: &str) {
+    let data: Vec<u8> = wide(value).iter().flat_map(|c| c.to_le_bytes()).collect();
+    write(KEY, name, REG_SZ, &data);
+}
+
 pub fn get_i32(name: &str) -> Option<i32> {
     get_u32(name).map(|v| v as i32)
 }
@@ -93,11 +102,11 @@ fn run_command() -> String {
     format!("\"{}\"", exe_path())
 }
 
-fn autostart_value() -> Option<String> {
+fn read_string(key: &str, name: &str) -> Option<String> {
     let mut size = 0u32;
     unsafe {
-        let key = wide(RUN_KEY);
-        let name = wide(RUN_VALUE);
+        let key = wide(key);
+        let name = wide(name);
         if RegGetValueW(
             HKEY_CURRENT_USER,
             key.as_ptr(),
@@ -127,6 +136,10 @@ fn autostart_value() -> Option<String> {
         let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..end]))
     }
+}
+
+fn autostart_value() -> Option<String> {
+    read_string(RUN_KEY, RUN_VALUE)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
