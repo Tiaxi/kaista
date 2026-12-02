@@ -1,5 +1,6 @@
 // Resources compiled into kaista.exe by build.rs. Control ids must match src/settings_window.rs.
 #include <winresrc.h>
+#include <commctrl.h>
 
 1 ICON "kaista.ico"
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "kaista.manifest"
@@ -24,10 +25,12 @@ CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "kaista.manifest"
 #define IDC_RESET_POSITION 1025
 #define IDC_BITS           1030
 #define IDC_AUTOSTART      1031
+#define IDC_AUTOSTART_ADMIN 1032
+#define IDC_INTERFACES     1040
 
 #define DROPDOWN CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 
-IDD_SETTINGS DIALOGEX 0, 0, 481, 197
+IDD_SETTINGS DIALOGEX 0, 0, 481, 313
 STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 EXSTYLE WS_EX_APPWINDOW
 CAPTION "Kaista settings"
@@ -63,9 +66,14 @@ BEGIN
     AUTOCHECKBOX    "Let clicks pass through (needs transparency and on top)", IDC_CLICK_THROUGH, 252, 84, 214, 10
     PUSHBUTTON      "Move graph to screen corner", IDC_RESET_POSITION, 252, 98, 110, 14
 
-    GROUPBOX        "General", -1, 244, 126, 230, 43
+    GROUPBOX        "General", -1, 244, 126, 230, 56
     AUTOCHECKBOX    "Show speeds in bits (Mbps)", IDC_BITS, 252, 139, 214, 10
     AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 252, 152, 214, 10
+    AUTOCHECKBOX    "As administrator, for per-app speeds", IDC_AUTOSTART_ADMIN, 264, 165, 202, 10
 
-    DEFPUSHBUTTON   "Close", IDOK, 424, 176, 50, 14
+    GROUPBOX        "Network interfaces", -1, 7, 189, 467, 96
+    LTEXT           "Kaista counts the ticked interfaces. VPN adapters (such as Tailscale) are unticked by default, because their traffic also goes through a physical adapter.", -1, 15, 202, 451, 17
+    CONTROL         "", IDC_INTERFACES, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_NOSORTHEADER | LVS_SHOWSELALWAYS | WS_BORDER | WS_TABSTOP, 15, 221, 451, 57
+
+    DEFPUSHBUTTON   "Close", IDOK, 424, 292, 50, 14
 END

@@ -42,6 +42,15 @@ fn read_u32(key: &str, name: &str) -> Option<u32> {
     ok.then_some(value)
 }
 
+pub fn get_string(name: &str) -> Option<String> {
+    read_string(KEY, name)
+}
+
+pub fn set_string(name: &str, value: &str) {
+    let data: Vec<u8> = wide(value).iter().flat_map(|c| c.to_le_bytes()).collect();
+    write(KEY, name, REG_SZ, &data);
+}
+
 pub fn get_i32(name: &str) -> Option<i32> {
     get_u32(name).map(|v| v as i32)
 }
@@ -93,11 +102,11 @@ fn run_command() -> String {
     format!("\"{}\"", exe_path())
 }
 
-fn autostart_value() -> Option<String> {
+fn read_string(key: &str, name: &str) -> Option<String> {
     let mut size = 0u32;
     unsafe {
-        let key = wide(RUN_KEY);
-        let name = wide(RUN_VALUE);
+        let key = wide(key);
+        let name = wide(name);
         if RegGetValueW(
             HKEY_CURRENT_USER,
             key.as_ptr(),
@@ -129,11 +138,113 @@ fn autostart_value() -> Option<String> {
     }
 }
 
-pub fn autostart_enabled() -> bool {
-    autostart_value().is_some()
+fn autostart_value() -> Option<String> {
+    read_string(RUN_KEY, RUN_VALUE)
 }
 
-pub fn set_autostart(on: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Autostart {
+    Off,
+    /// The Run entry: starts at sign-in without administrator rights.
+    On,
+    /// A scheduled task that starts Kaista as administrator at sign-in, without a UAC prompt.
+    Admin,
+}
+
+const TASK: &str = "Kaista";
+
+pub fn autostart() -> Autostart {
+    if get_u32("AutostartAdmin").unwrap_or(0) != 0 {
+        Autostart::Admin
+    } else if autostart_value().is_some() {
+        Autostart::On
+    } else {
+        Autostart::Off
+    }
+}
+
+/// Switches autostart; creating or removing the administrator task needs administrator rights.
+pub fn set_autostart(mode: Autostart) {
+    if mode == Autostart::Admin {
+        if !create_task() {
+            return;
+        }
+        set_u32("AutostartAdmin", 1);
+        set_run_entry(false);
+        return;
+    }
+    if autostart() == Autostart::Admin {
+        if !schtasks(&["/Delete", "/TN", TASK, "/F"]) {
+            return;
+        }
+        set_u32("AutostartAdmin", 0);
+    }
+    set_run_entry(mode == Autostart::On);
+}
+
+fn schtasks(args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("schtasks.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// A task that runs Kaista with the user's highest rights when they sign in. Unlike the
+/// defaults, it may run on battery and isn't stopped after three days.
+fn create_task() -> bool {
+    let user = xml_escape(&format!(
+        "{}\\{}",
+        std::env::var("USERDOMAIN").unwrap_or_default(),
+        std::env::var("USERNAME").unwrap_or_default()
+    ));
+    let exe = xml_escape(&exe_path());
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Starts Kaista as administrator at sign-in.</Description></RegistrationInfo>
+  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command></Exec></Actions>
+</Task>
+"#
+    );
+    let file = std::env::temp_dir().join("kaista-task.xml");
+    let data: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain(xml.encode_utf16().flat_map(|c| c.to_le_bytes()))
+        .collect();
+    if std::fs::write(&file, data).is_err() {
+        return false;
+    }
+    let file = file.to_string_lossy().into_owned();
+    let ok = schtasks(&["/Create", "/TN", TASK, "/XML", &file, "/F"]);
+    let _ = std::fs::remove_file(&file);
+    ok
+}
+
+fn set_run_entry(on: bool) {
     if on {
         let data: Vec<u8> = wide(&run_command())
             .iter()
@@ -151,11 +262,18 @@ pub fn set_autostart(on: bool) {
     }
 }
 
-/// If autostart is on but the exe has moved since, point the Run entry at the new location.
-pub fn repair_autostart() {
-    if let Some(current) = autostart_value() {
-        if !current.eq_ignore_ascii_case(&run_command()) {
-            set_autostart(true);
+/// If autostart is on but the exe has moved since, point it at the new location. The
+/// administrator task can only be updated while running as administrator.
+pub fn repair_autostart(elevated: bool) {
+    match autostart() {
+        Autostart::Admin if elevated => {
+            create_task();
         }
+        Autostart::On
+            if !autostart_value().is_some_and(|v| v.eq_ignore_ascii_case(&run_command())) =>
+        {
+            set_run_entry(true);
+        }
+        _ => {}
     }
 }

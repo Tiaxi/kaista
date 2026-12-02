@@ -22,6 +22,7 @@ jobs:
 
       - name: Install MinGW linker
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+        timeout-minutes: 5  # apt mirrors occasionally hang
 
       - name: Install Rust target and components
         run: |

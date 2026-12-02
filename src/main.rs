@@ -2,6 +2,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod apps;
 mod graph;
 mod net;
 mod options;
@@ -10,6 +11,7 @@ mod settings_window;
 mod shell;
 #[cfg(feature = "snapshot")]
 mod snapshot;
+mod traffic;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -21,7 +23,7 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
@@ -36,6 +38,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use graph::Sample;
 use options::Options;
+use settings::Autostart;
 
 const CLASS: &str = "KaistaGraph";
 const WM_TRAY: u32 = WM_APP + 1;
@@ -43,6 +46,8 @@ const WM_SHOW_EXISTING: u32 = WM_APP + 2;
 const TIMER_ID: usize = 1;
 const TRAY_ID: u32 = 1;
 const HISTORY: usize = 3600;
+/// Tells a copy started by "Restart as administrator" to wait for the old one to exit.
+const RESTARTED_ARG: &str = "--restarted";
 
 // Menu command ids.
 const ID_TOGGLE: usize = 1;
@@ -56,6 +61,8 @@ static SKIP_TRAY_UP: AtomicBool = AtomicBool::new(false);
 
 struct App {
     counters: net::Counters,
+    /// Which interfaces the user chose to count or not.
+    choices: net::Choices,
     history: VecDeque<Sample>,
     ticks: u64,
     last: Instant,
@@ -63,6 +70,9 @@ struct App {
     opts: Options,
     tray_icon: HICON,
     custom_colors: [u32; 16],
+    /// Showing the per-app list instead of the graph.
+    show_apps: bool,
+    apps: apps::Apps,
 }
 
 thread_local! {
@@ -96,9 +106,7 @@ fn main() {
             return;
         }
 
-        let mutex = wide("Local\\Kaista.SingleInstance");
-        let _instance = CreateMutexW(null(), 0, mutex.as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        if !single_instance() {
             // Already running: just pop up the existing graph, letting it take the foreground.
             let existing = FindWindowW(wide(CLASS).as_ptr(), null());
             if !existing.is_null() {
@@ -112,7 +120,8 @@ fn main() {
 
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
-        settings::repair_autostart();
+        let elevated = traffic::is_elevated();
+        settings::repair_autostart(elevated);
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             Ordering::Relaxed,
@@ -155,6 +164,14 @@ fn main() {
         if hwnd.is_null() {
             return;
         }
+        // When running as administrator, let Explorer and a non-elevated second instance through.
+        for msg in [
+            WM_TRAY,
+            WM_SHOW_EXISTING,
+            TASKBAR_CREATED.load(Ordering::Relaxed),
+        ] {
+            ChangeWindowMessageFilterEx(hwnd, msg, MSGFLT_ALLOW, null_mut());
+        }
 
         let opts = Options::load();
         let history = VecDeque::with_capacity(HISTORY);
@@ -162,6 +179,7 @@ fn main() {
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 counters: net::Counters::new(),
+                choices: net::load_choices(),
                 history,
                 ticks: 0,
                 last: Instant::now(),
@@ -169,8 +187,11 @@ fn main() {
                 opts,
                 tray_icon: icon,
                 custom_colors: [0x00FF_FFFF; 16],
+                show_apps: false,
+                apps: apps::Apps::new(),
             })
         });
+        set_show_apps(hwnd, settings::get_u32("View").unwrap_or(0) == 1);
         apply_window_options(hwnd, &opts);
         tray(hwnd, NIM_ADD, icon, "Kaista");
         SetTimer(hwnd, TIMER_ID, 1000, None);
@@ -186,6 +207,62 @@ fn main() {
             }
         }
     }
+}
+
+/// Takes the single-instance lock. A copy restarted as administrator waits for the old one to
+/// exit. Returns false if Kaista is already running.
+unsafe fn single_instance() -> bool {
+    let restarted = std::env::args().any(|a| a == RESTARTED_ARG);
+    let name = wide("Local\\Kaista.SingleInstance");
+    for _ in 0..50 {
+        let mutex = CreateMutexW(null(), 0, name.as_ptr());
+        // An elevated instance's mutex can't be opened by a normal one: access denied.
+        let err = GetLastError();
+        if !mutex.is_null() && err != ERROR_ALREADY_EXISTS {
+            return true; // Held until the process exits.
+        }
+        if !mutex.is_null() {
+            CloseHandle(mutex);
+        }
+        if !restarted {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// Starts Kaista again as administrator (after a UAC prompt) and exits this copy.
+unsafe fn restart_as_admin(hwnd: HWND) {
+    let mut path = vec![0u16; 32768];
+    let len = GetModuleFileNameW(null_mut(), path.as_mut_ptr(), path.len() as u32) as usize;
+    path.truncate(len);
+    path.push(0);
+    let (verb, args) = (wide("runas"), wide(RESTARTED_ARG));
+    let mut info: SHELLEXECUTEINFOW = zeroed();
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.hwnd = hwnd;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = path.as_ptr();
+    info.lpParameters = args.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    // Fails if the user says no at the UAC prompt; then keep running.
+    if ShellExecuteExW(&mut info) != 0 {
+        settings::set_u32("Visible", 1);
+        DestroyWindow(hwnd);
+    }
+}
+
+/// Switches between the graph and the per-app list.
+unsafe fn set_show_apps(hwnd: HWND, show: bool) {
+    with_app(|a| {
+        a.show_apps = show;
+        if show {
+            a.apps.start();
+        }
+    });
+    settings::set_u32("View", show as u32);
+    InvalidateRect(hwnd, null(), 0);
 }
 
 /// The bottom-right corner of the primary screen's work area.
@@ -306,7 +383,7 @@ unsafe fn tick(hwnd: HWND) {
         let now = Instant::now();
         let dt = now.duration_since(a.last).as_secs_f64().max(0.001);
         a.last = now;
-        let (rx, tx) = a.counters.poll();
+        let (rx, tx) = a.counters.poll(&a.choices);
         a.total.0 += rx;
         a.total.1 += tx;
         let sample = (rx as f64 / dt, tx as f64 / dt);
@@ -324,6 +401,9 @@ unsafe fn tick(hwnd: HWND) {
             graph::fmt_bytes(a.total.0),
             graph::fmt_bytes(a.total.1),
         );
+        if a.show_apps {
+            a.apps.update();
+        }
         let icon = graph::tray_icon(&a.history, a.opts.down_color, a.opts.up_color);
         let old = std::mem::replace(&mut a.tray_icon, icon);
         (icon, old, tip)
@@ -336,7 +416,27 @@ unsafe fn tick(hwnd: HWND) {
         if IsWindowVisible(hwnd) != 0 {
             InvalidateRect(hwnd, null(), 0);
         }
+        settings_window::update_interfaces();
     }
+}
+
+/// Counts an interface or not, as the user ticked it in the settings.
+fn set_interface_counted(id: &str, counted: bool) {
+    with_app(|a| {
+        let auto = a
+            .counters
+            .interfaces
+            .iter()
+            .find(|i| i.id == id)
+            .map(|i| i.auto);
+        // Only differences from the default are kept, so they survive better defaults later.
+        if auto == Some(counted) {
+            a.choices.remove(id);
+        } else {
+            a.choices.insert(id.to_string(), counted);
+        }
+        net::save_choices(&a.choices);
+    });
 }
 
 unsafe fn show_graph(hwnd: HWND) {
@@ -391,22 +491,27 @@ unsafe fn tray_click(hwnd: HWND) {
     }
 }
 
-unsafe fn build_menu(visible: bool, autostart: bool) -> HMENU {
+unsafe fn build_menu(visible: bool, autostart: Autostart) -> HMENU {
     let menu = CreatePopupMenu();
-    let item = |id: usize, text: &str, checked: bool| {
-        let flags = if checked { MF_CHECKED } else { MF_STRING };
-        AppendMenuW(menu, flags, id, wide(text).as_ptr());
+    let item = |id: usize, text: &str, flags: MENU_ITEM_FLAGS| {
+        AppendMenuW(menu, MF_STRING | flags, id, wide(text).as_ptr());
     };
-    item(
-        ID_TOGGLE,
-        if visible { "Hide graph" } else { "Show graph" },
-        false,
-    );
-    item(ID_SETTINGS, "Settings…", false);
+    let toggle = if visible { "Hide graph" } else { "Show graph" };
+    item(ID_TOGGLE, toggle, 0);
+    item(ID_SETTINGS, "Settings…", 0);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    item(ID_AUTOSTART, "Start with Windows", autostart);
+    let mut flags = if autostart == Autostart::Off {
+        0
+    } else {
+        MF_CHECKED
+    };
+    // Only an administrator can remove the administrator task.
+    if autostart == Autostart::Admin && !traffic::is_elevated() {
+        flags |= MF_GRAYED;
+    }
+    item(ID_AUTOSTART, "Start with Windows", flags);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    item(ID_EXIT, "Exit", false);
+    item(ID_EXIT, "Exit", 0);
     SetMenuDefaultItem(menu, ID_TOGGLE as u32, 0);
     menu
 }
@@ -427,7 +532,7 @@ unsafe fn pick_color(hwnd: HWND, initial: u32) -> Option<u32> {
 
 unsafe fn show_menu(hwnd: HWND) {
     let visible = shell::in_view(hwnd);
-    let autostart = settings::autostart_enabled();
+    let autostart = settings::autostart();
     let menu = build_menu(visible, autostart);
 
     let mut pt: POINT = zeroed();
@@ -451,7 +556,10 @@ unsafe fn show_menu(hwnd: HWND) {
         ID_TOGGLE => bring_up(hwnd),
         ID_SETTINGS => settings_window::open(hwnd),
         ID_AUTOSTART => {
-            settings::set_autostart(!autostart);
+            settings::set_autostart(match autostart {
+                Autostart::Off => Autostart::On,
+                _ => Autostart::Off,
+            });
             settings_window::refresh();
         }
         ID_EXIT => {
@@ -477,6 +585,7 @@ unsafe fn paint(hwnd: HWND) {
     with_app(|a| {
         let view = graph::View {
             history: &a.history,
+            apps: a.show_apps.then_some(&a.apps),
             ticks: a.ticks,
             opts: &a.opts,
             light,
@@ -490,7 +599,35 @@ unsafe fn paint(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
-/// Edges resize, the "×" is a button, everything else drags the window.
+#[derive(Clone, Copy)]
+enum Button {
+    Close,
+    SwitchView,
+    RestartAsAdmin,
+}
+
+/// The button at client point (x, y) of the graph window, if any.
+unsafe fn button_at(hwnd: HWND, x: i32, y: i32) -> Option<Button> {
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let dpi = GetDpiForWindow(hwnd);
+    let pt = opts().text_pt;
+    let inside = |r: RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+    let needs_admin =
+        with_app(|a| a.show_apps && matches!(a.apps.status, apps::Status::NeedsAdmin));
+    if inside(graph::close_rect(rc.right, dpi, pt)) {
+        Some(Button::Close)
+    } else if inside(graph::view_switch_rect(rc.right, dpi, pt)) {
+        Some(Button::SwitchView)
+    } else if needs_admin == Some(true) && inside(graph::restart_rect(rc.right, rc.bottom, dpi, pt))
+    {
+        Some(Button::RestartAsAdmin)
+    } else {
+        None
+    }
+}
+
+/// Edges resize, the buttons are buttons, everything else drags the window.
 unsafe fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let x = (lparam & 0xFFFF) as i16 as i32;
     let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
@@ -500,9 +637,7 @@ unsafe fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
     let b = graph::scale(6, dpi);
     let (left, right) = (x < r.left + b, x >= r.right - b);
     let (top, bottom) = (y < r.top + b, y >= r.bottom - b);
-    let close = graph::close_rect(r.right - r.left, dpi, opts().text_pt);
-    let (cx, cy) = (x - r.left, y - r.top);
-    let in_close = cx >= close.left + b / 2 && cy < close.bottom && !top && !right;
+    let on_button = button_at(hwnd, x - r.left, y - r.top).is_some();
     let hit = match (top, bottom, left, right) {
         (true, _, true, _) => HTTOPLEFT,
         (true, _, _, true) => HTTOPRIGHT,
@@ -512,7 +647,7 @@ unsafe fn hit_test(hwnd: HWND, lparam: LPARAM) -> LRESULT {
         (_, true, ..) => HTBOTTOM,
         (_, _, true, _) => HTLEFT,
         (_, _, _, true) => HTRIGHT,
-        _ if in_close => HTCLIENT,
+        _ if on_button => HTCLIENT,
         _ => HTCAPTION,
     };
     hit as LRESULT
@@ -553,8 +688,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         // Double-clicking the "caption" would otherwise try to maximize.
         WM_NCLBUTTONDBLCLK => 0,
         WM_LBUTTONUP => {
-            // Only the "×" area is client area, so any click here is on it.
-            hide_graph(hwnd);
+            // Only the buttons are client area.
+            let (x, y) = (
+                (lparam & 0xFFFF) as i16 as i32,
+                (lparam >> 16) as i16 as i32,
+            );
+            match button_at(hwnd, x, y) {
+                Some(Button::Close) => hide_graph(hwnd),
+                Some(Button::SwitchView) => {
+                    let show = with_app(|a| !a.show_apps).unwrap_or(false);
+                    set_show_apps(hwnd, show);
+                }
+                Some(Button::RestartAsAdmin) => restart_as_admin(hwnd),
+                None => {}
+            }
             0
         }
         WM_KEYDOWN if wparam == VK_ESCAPE as usize => {
@@ -599,6 +746,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_ID);
+            if with_app(|a| matches!(a.apps.status, apps::Status::Running)) == Some(true) {
+                traffic::stop();
+            }
             tray(hwnd, NIM_DELETE, null_mut(), "");
             save_rect(hwnd);
             PostQuitMessage(0);

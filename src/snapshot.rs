@@ -7,6 +7,7 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Graphics::Gdi::*;
 
+use crate::apps::Apps;
 use crate::graph::{self, Sample, View};
 use crate::options::{Layout, Options, Style, Theme};
 
@@ -94,8 +95,13 @@ pub unsafe fn run(file: &str) {
         false,
     ));
 
+    let apps_running = Apps::sample();
+    let apps_admin = Apps::new();
+    let apps_views = [&apps_running, &apps_admin];
+
     let (tw, th, gap, cols) = (320, 130, 8, 3);
-    let rows = variants.len().div_ceil(cols) as i32;
+    let tiles = variants.len() + apps_views.len();
+    let rows = tiles.div_ceil(cols) as i32;
     let (w, h) = (cols as i32 * (tw + gap) + gap, rows * (th + gap) + gap);
 
     let mut bmi: BITMAPINFO = zeroed();
@@ -111,7 +117,13 @@ pub unsafe fn run(file: &str) {
     let old = SelectObject(dc, bmp);
     PatBlt(dc, 0, 0, w, h, WHITENESS);
 
-    for (i, (opts, light)) in variants.iter().enumerate() {
+    let default = Options::default();
+    let apps_tiles = apps_views.iter().map(|a| (&default, false, Some(*a)));
+    let tiles = variants
+        .iter()
+        .map(|(o, l)| (o, *l, None))
+        .chain(apps_tiles);
+    for (i, (opts, light, apps)) in tiles.enumerate() {
         let (col, row) = ((i % cols) as i32, (i / cols) as i32);
         SetViewportOrgEx(
             dc,
@@ -121,9 +133,10 @@ pub unsafe fn run(file: &str) {
         );
         let view = View {
             history: &history,
+            apps,
             ticks,
             opts,
-            light: *light,
+            light,
         };
         graph::draw(dc, tw, th, 96, &view);
     }
@@ -159,6 +172,24 @@ pub unsafe fn settings(file: &str) {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    // Real app state, so the interface list shows this machine's interfaces.
+    crate::APP.with(|a| {
+        *a.borrow_mut() = Some(crate::App {
+            counters: crate::net::Counters::new(),
+            choices: crate::net::Choices::new(),
+            history: VecDeque::new(),
+            ticks: 0,
+            last: std::time::Instant::now(),
+            total: (0, 0),
+            opts: Options::default(),
+            tray_icon: null_mut(),
+            custom_colors: [0; 16],
+            show_apps: false,
+            apps: Apps::new(),
+        })
+    });
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    crate::with_app(|a| a.counters.poll(&a.choices));
     crate::settings_window::open(null_mut());
     let dlg = GetForegroundWindow();
     let mut msg: MSG = zeroed();
