@@ -16,7 +16,7 @@ Windows 11 may hide the icon under `^`. Drag it onto the taskbar to keep it visi
 ## Use
 
 - **Left-click** the tray icon to show or hide the graph. If the graph is covered or on another
-  virtual desktop, the click brings it to the front instead. The graph is also in Alt+Tab.
+  virtual desktop, the click brings it to the front instead.
 - Drag the graph to move it and drag its edges to resize it.
 - Click **Apps** in the graph's header to see each app's download and upload speed. Windows only
   shows per-app traffic to administrators, so click *Restart as administrator* there. To start that way

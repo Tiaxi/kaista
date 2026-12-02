@@ -148,7 +148,7 @@ fn main() {
 
         let r = initial_rect();
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED,
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW,
             class.as_ptr(),
             wide("Kaista").as_ptr(),
             WS_POPUP,
@@ -315,10 +315,11 @@ unsafe fn save_rect(hwnd: HWND) {
     }
 }
 
-/// Transparency, always-on-top and click-through. The window isn't a tool window, so it's
-/// listed in Alt+Tab.
+/// Transparency, always-on-top and click-through. As a tool window, the graph stays off the
+/// taskbar, where the tray icon already is. That keeps it out of Alt+Tab too: Windows 10+ lists
+/// a window in both or neither.
 unsafe fn apply_window_options(hwnd: HWND, o: &Options) {
-    let mut ex = WS_EX_LAYERED;
+    let mut ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
     if o.click_through_active() {
         ex |= WS_EX_TRANSPARENT;
     }
@@ -440,11 +441,7 @@ fn set_interface_counted(id: &str, counted: bool) {
 }
 
 unsafe fn show_graph(hwnd: HWND) {
-    let was_visible = IsWindowVisible(hwnd) != 0;
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    if !was_visible {
-        shell::remove_taskbar_button(hwnd);
-    }
     let z = if opts().on_top {
         HWND_TOPMOST
     } else {
@@ -758,9 +755,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
             let icon = with_app(|a| a.tray_icon).unwrap_or(null_mut());
             tray(hwnd, NIM_ADD, icon, "Kaista");
-            if IsWindowVisible(hwnd) != 0 {
-                shell::remove_taskbar_button(hwnd);
-            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
