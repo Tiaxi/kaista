@@ -1,0 +1,148 @@
+//! Dev-only (feature "snapshot"): renders the graph in every style over synthetic traffic to one
+//! BMP, so the look can be checked without Windows. Run with KAISTA_SNAPSHOT=<file.bmp>.
+
+use std::collections::VecDeque;
+use std::mem::{size_of, zeroed};
+use std::ptr::null_mut;
+
+use windows_sys::Win32::Graphics::Gdi::*;
+
+use crate::graph::{self, Sample, View};
+use crate::options::{Layout, Options, Style, Theme};
+
+pub fn path() -> Option<String> {
+    std::env::var("KAISTA_SNAPSHOT").ok()
+}
+
+/// Ten minutes of made-up traffic: a big download, a slower one, an upload, and noise.
+fn synthetic(n: usize) -> VecDeque<Sample> {
+    let mut seed = 12345u64;
+    let mut rnd = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as f64 / (1u64 << 31) as f64
+    };
+    (0..n)
+        .map(|t| {
+            let t = t as f64;
+            let mut d = 30_000.0 + 40_000.0 * rnd();
+            let mut u = 8_000.0 + 10_000.0 * rnd();
+            if (440.0..520.0).contains(&t) {
+                d += 6_000_000.0 * (0.8 + 0.4 * rnd());
+                u += 150_000.0 * rnd();
+            }
+            if (540.0..580.0).contains(&t) {
+                d += 2_500_000.0 * (0.7 + 0.3 * rnd());
+            }
+            if (560.0..600.0).contains(&t) {
+                u += 1_800_000.0 * (0.6 + 0.4 * rnd());
+            }
+            if rnd() < 0.04 {
+                d += 1_500_000.0 * rnd();
+            }
+            (d, u)
+        })
+        .collect()
+}
+
+pub unsafe fn run(file: &str) {
+    let history = synthetic(600);
+    let ticks = 600;
+
+    let mut variants: Vec<(Options, bool)> = Vec::new();
+    for layout in [Layout::Overlap, Layout::Stacked, Layout::Split] {
+        for style in [Style::Area, Style::Line, Style::Bars] {
+            variants.push((
+                Options {
+                    layout,
+                    style,
+                    grid_secs: 30,
+                    ..Options::default()
+                },
+                false,
+            ));
+        }
+    }
+    let light = Options {
+        theme: Theme::Light,
+        ..Options::default()
+    };
+    variants.push((
+        Options {
+            layout: Layout::Overlap,
+            ..light
+        },
+        true,
+    ));
+    variants.push((
+        Options {
+            layout: Layout::Split,
+            style: Style::Bars,
+            separate_up_scale: true,
+            ..light
+        },
+        true,
+    ));
+    variants.push((
+        Options {
+            bits: true,
+            scale_mbps: 100,
+            text_pt: 11,
+            ..Options::default()
+        },
+        false,
+    ));
+
+    let (tw, th, gap, cols) = (320, 130, 8, 3);
+    let rows = variants.len().div_ceil(cols) as i32;
+    let (w, h) = (cols as i32 * (tw + gap) + gap, rows * (th + gap) + gap);
+
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let dc = CreateCompatibleDC(null_mut());
+    let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    let old = SelectObject(dc, bmp);
+    PatBlt(dc, 0, 0, w, h, WHITENESS);
+
+    for (i, (opts, light)) in variants.iter().enumerate() {
+        let (col, row) = ((i % cols) as i32, (i / cols) as i32);
+        SetViewportOrgEx(
+            dc,
+            gap + col * (tw + gap),
+            gap + row * (th + gap),
+            null_mut(),
+        );
+        let view = View {
+            history: &history,
+            ticks,
+            opts,
+            light: *light,
+        };
+        graph::draw(dc, tw, th, 96, &view);
+    }
+    GdiFlush();
+
+    let px = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize);
+    let mut out = Vec::new();
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(54 + px.len() as u32).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(std::slice::from_raw_parts(
+        &bmi.bmiHeader as *const _ as *const u8,
+        40,
+    ));
+    out.extend_from_slice(px);
+    let _ = std::fs::write(file, out);
+
+    SelectObject(dc, old);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}

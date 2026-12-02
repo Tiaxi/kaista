@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Check tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Compare versions
+        id: check
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$tag" != "$crate" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"
+            exit 1
+          fi
+          echo "version=$tag" >>"$GITHUB_OUTPUT"
+
+  # The tag need not point at a commit CI has already checked.
+  ci:
+    name: CI
+    needs: [version]
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Build and publish
+    needs: [version, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install MinGW linker
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+
+      - name: Install Rust target
+        run: |
+          rustup update stable
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Collect artifacts
+        run: |
+          mkdir dist
+          cp target/x86_64-pc-windows-gnu/release/kaista.exe dist/
+          cd dist && sha256sum kaista.exe >kaista.exe.sha256
+
+      # A version with a suffix (0.2.0-beta.1) is a pre-release.
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          flags=()
+          case "$VERSION" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/kaista.exe dist/kaista.exe.sha256 \
+            --repo "$GITHUB_REPOSITORY" --title "Kaista $VERSION" --generate-notes "${flags[@]}"
