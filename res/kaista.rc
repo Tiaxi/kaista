@@ -1,0 +1,71 @@
+// Resources compiled into kaista.exe by build.rs. Control ids must match src/settings_window.rs.
+#include <winresrc.h>
+
+1 ICON "kaista.ico"
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "kaista.manifest"
+
+#define IDD_SETTINGS       100
+#define IDC_LAYOUT         1001
+#define IDC_STYLE          1002
+#define IDC_SCALE          1003
+#define IDC_SEPARATE_UP    1004
+#define IDC_SCALE_LABEL    1005
+#define IDC_GRID           1006
+#define IDC_DOWN_SWATCH    1007
+#define IDC_DOWN_COLOR     1008
+#define IDC_UP_SWATCH      1009
+#define IDC_UP_COLOR       1010
+#define IDC_RESET_COLORS   1011
+#define IDC_TRANSPARENCY   1020
+#define IDC_THEME          1021
+#define IDC_TEXT           1022
+#define IDC_ON_TOP         1023
+#define IDC_CLICK_THROUGH  1024
+#define IDC_RESET_POSITION 1025
+#define IDC_BITS           1030
+#define IDC_AUTOSTART      1031
+
+#define DROPDOWN CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+IDD_SETTINGS DIALOGEX 0, 0, 481, 197
+STYLE DS_SHELLFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+EXSTYLE WS_EX_APPWINDOW
+CAPTION "Kaista settings"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    GROUPBOX        "Graph", -1, 7, 7, 230, 147
+    LTEXT           "Layout:", -1, 15, 22, 58, 8
+    COMBOBOX        IDC_LAYOUT, 76, 20, 153, 120, DROPDOWN
+    LTEXT           "Style:", -1, 15, 39, 58, 8
+    COMBOBOX        IDC_STYLE, 76, 37, 153, 120, DROPDOWN
+    LTEXT           "Scale:", -1, 15, 56, 58, 8
+    COMBOBOX        IDC_SCALE, 76, 54, 153, 160, DROPDOWN
+    AUTOCHECKBOX    "Separate automatic scale for upload (two graphs)", IDC_SEPARATE_UP, 15, 71, 214, 10
+    AUTOCHECKBOX    "Show the scale in the top-right corner", IDC_SCALE_LABEL, 15, 84, 214, 10
+    LTEXT           "Time grid:", -1, 15, 101, 58, 8
+    COMBOBOX        IDC_GRID, 76, 99, 153, 120, DROPDOWN
+    LTEXT           "Download color:", -1, 15, 119, 58, 8
+    LTEXT           "", IDC_DOWN_SWATCH, 76, 117, 22, 12, WS_BORDER
+    PUSHBUTTON      "Change...", IDC_DOWN_COLOR, 102, 116, 50, 14
+    LTEXT           "Upload color:", -1, 15, 136, 58, 8
+    LTEXT           "", IDC_UP_SWATCH, 76, 134, 22, 12, WS_BORDER
+    PUSHBUTTON      "Change...", IDC_UP_COLOR, 102, 133, 50, 14
+    PUSHBUTTON      "Default colors", IDC_RESET_COLORS, 169, 133, 60, 14
+
+    GROUPBOX        "Window", -1, 244, 7, 230, 112
+    LTEXT           "Transparency:", -1, 252, 22, 58, 8
+    COMBOBOX        IDC_TRANSPARENCY, 313, 20, 153, 140, DROPDOWN
+    LTEXT           "Theme:", -1, 252, 39, 58, 8
+    COMBOBOX        IDC_THEME, 313, 37, 153, 120, DROPDOWN
+    LTEXT           "Text size:", -1, 252, 56, 58, 8
+    COMBOBOX        IDC_TEXT, 313, 54, 153, 120, DROPDOWN
+    AUTOCHECKBOX    "Always on top", IDC_ON_TOP, 252, 71, 214, 10
+    AUTOCHECKBOX    "Let clicks pass through (needs transparency and on top)", IDC_CLICK_THROUGH, 252, 84, 214, 10
+    PUSHBUTTON      "Move graph to screen corner", IDC_RESET_POSITION, 252, 98, 110, 14
+
+    GROUPBOX        "General", -1, 244, 126, 230, 43
+    AUTOCHECKBOX    "Show speeds in bits (Mbps)", IDC_BITS, 252, 139, 214, 10
+    AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 252, 152, 214, 10
+
+    DEFPUSHBUTTON   "Close", IDOK, 424, 176, 50, 14
+END

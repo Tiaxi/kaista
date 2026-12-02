@@ -6,6 +6,8 @@ mod graph;
 mod net;
 mod options;
 mod settings;
+mod settings_window;
+mod shell;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 
@@ -13,11 +15,12 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -32,9 +35,7 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use graph::Sample;
-use options::{
-    Options, GRID_SECS, LAYOUTS, MAX_TRANSPARENCY, SCALES_MBPS, STYLES, TEXT_SIZES, THEMES,
-};
+use options::Options;
 
 const CLASS: &str = "KaistaGraph";
 const WM_TRAY: u32 = WM_APP + 1;
@@ -43,29 +44,15 @@ const TIMER_ID: usize = 1;
 const TRAY_ID: u32 = 1;
 const HISTORY: usize = 3600;
 
-// Menu command ids. Ranges are "base + index into the matching list".
+// Menu command ids.
 const ID_TOGGLE: usize = 1;
-const ID_BITS: usize = 2;
+const ID_SETTINGS: usize = 2;
 const ID_AUTOSTART: usize = 3;
 const ID_EXIT: usize = 9;
-const ID_LAYOUT: usize = 100;
-const ID_STYLE: usize = 110;
-const ID_SCALE_AUTO: usize = 120;
-const ID_SCALE: usize = 121;
-const ID_SEPARATE_UP: usize = 140;
-const ID_GRID: usize = 150;
-const ID_SCALE_LABEL: usize = 160;
-const ID_DOWN_COLOR: usize = 170;
-const ID_UP_COLOR: usize = 171;
-const ID_RESET_COLORS: usize = 172;
-const ID_TRANSPARENCY: usize = 200; // + percent / 10
-const ID_ON_TOP: usize = 220;
-const ID_CLICK_THROUGH: usize = 221;
-const ID_RESET_POSITION: usize = 222;
-const ID_THEME: usize = 230;
-const ID_TEXT: usize = 240;
 
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Set by a double-click on the tray icon, whose second button-up shouldn't toggle again.
+static SKIP_TRAY_UP: AtomicBool = AtomicBool::new(false);
 
 struct App {
     counters: net::Counters,
@@ -103,19 +90,28 @@ fn main() {
             snapshot::run(&file);
             return;
         }
+        #[cfg(feature = "snapshot")]
+        if let Some(file) = snapshot::settings_path() {
+            snapshot::settings(&file);
+            return;
+        }
 
         let mutex = wide("Local\\Kaista.SingleInstance");
         let _instance = CreateMutexW(null(), 0, mutex.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Already running: just pop up the existing graph.
+            // Already running: just pop up the existing graph, letting it take the foreground.
             let existing = FindWindowW(wide(CLASS).as_ptr(), null());
             if !existing.is_null() {
+                let mut pid = 0;
+                GetWindowThreadProcessId(existing, &mut pid);
+                AllowSetForegroundWindow(pid);
                 PostMessageW(existing, WM_SHOW_EXISTING, 0, 0);
             }
             return;
         }
 
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         settings::repair_autostart();
         TASKBAR_CREATED.store(
             RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
@@ -124,19 +120,26 @@ fn main() {
 
         let hinstance = GetModuleHandleW(null());
         let class = wide(CLASS);
-        let wc = WNDCLASSW {
+        let icon = |metric| {
+            let size = GetSystemMetrics(metric);
+            LoadImageW(hinstance, 1 as _, IMAGE_ICON, size, size, LR_SHARED)
+        };
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: hinstance,
+            hIcon: icon(SM_CXICON),
+            hIconSm: icon(SM_CXSMICON),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             lpszClassName: class.as_ptr(),
             ..zeroed()
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
 
         let r = initial_rect();
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+            WS_EX_LAYERED,
             class.as_ptr(),
             wide("Kaista").as_ptr(),
             WS_POPUP,
@@ -177,8 +180,10 @@ fn main() {
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !settings_window::translate(&msg) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 }
@@ -233,9 +238,10 @@ unsafe fn save_rect(hwnd: HWND) {
     }
 }
 
-/// Transparency, always-on-top and click-through.
+/// Transparency, always-on-top and click-through. The window isn't a tool window, so it's
+/// listed in Alt+Tab.
 unsafe fn apply_window_options(hwnd: HWND, o: &Options) {
-    let mut ex = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+    let mut ex = WS_EX_LAYERED;
     if o.click_through_active() {
         ex |= WS_EX_TRANSPARENT;
     }
@@ -256,6 +262,29 @@ unsafe fn apply_window_options(hwnd: HWND, o: &Options) {
         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
     );
     InvalidateRect(hwnd, null(), 0);
+}
+
+/// Stores, saves and applies new options.
+unsafe fn set_options(hwnd: HWND, new: Options) {
+    with_app(|a| a.opts = new);
+    new.save();
+    apply_window_options(hwnd, &new);
+}
+
+/// Moves the graph to its default place in the screen corner and shows it.
+unsafe fn move_to_corner(hwnd: HWND) {
+    let r = default_rect();
+    SetWindowPos(
+        hwnd,
+        null_mut(),
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+    save_rect(hwnd);
+    show_graph(hwnd);
 }
 
 unsafe fn tray(hwnd: HWND, action: NOTIFY_ICON_MESSAGE, icon: HICON, tip: &str) {
@@ -311,7 +340,11 @@ unsafe fn tick(hwnd: HWND) {
 }
 
 unsafe fn show_graph(hwnd: HWND) {
+    let was_visible = IsWindowVisible(hwnd) != 0;
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    if !was_visible {
+        shell::remove_taskbar_button(hwnd);
+    }
     let z = if opts().on_top {
         HWND_TOPMOST
     } else {
@@ -335,213 +368,47 @@ unsafe fn hide_graph(hwnd: HWND) {
     settings::set_u32("Visible", 0);
 }
 
-unsafe fn toggle_graph(hwnd: HWND) {
-    if IsWindowVisible(hwnd) != 0 {
+/// Shows the graph in front and active, on a screen and on the current virtual desktop.
+unsafe fn bring_up(hwnd: HWND) {
+    if shell::is_cloaked(hwnd) {
+        // It's on another virtual desktop; when shown again, it appears on this one.
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    if !shell::on_a_screen(hwnd) {
+        move_to_corner(hwnd);
+    }
+    show_graph(hwnd);
+    SetForegroundWindow(hwnd);
+}
+
+/// A click on the tray icon hides the graph only if the user can see it; if it's covered or
+/// elsewhere, the click brings it up instead.
+unsafe fn tray_click(hwnd: HWND) {
+    if shell::in_view(hwnd) {
         hide_graph(hwnd);
     } else {
-        show_graph(hwnd);
+        bring_up(hwnd);
     }
 }
 
-/// Owns a popup menu; submenus added with `sub` are destroyed with their parent.
-struct Menu(HMENU);
-
-impl Menu {
-    unsafe fn new() -> Self {
-        Menu(CreatePopupMenu())
-    }
-    unsafe fn item(&self, id: usize, text: &str, checked: bool, enabled: bool) {
-        let mut flags = MF_STRING;
-        if checked {
-            flags |= MF_CHECKED;
-        }
-        if !enabled {
-            flags |= MF_GRAYED;
-        }
-        AppendMenuW(self.0, flags, id, wide(text).as_ptr());
-    }
-    unsafe fn sep(&self) {
-        AppendMenuW(self.0, MF_SEPARATOR, 0, null());
-    }
-    unsafe fn sub(&self, text: &str, sub: Menu) {
-        AppendMenuW(self.0, MF_POPUP, sub.0 as usize, wide(text).as_ptr());
-    }
-    /// Shows a round bullet on `chosen` among the ids first..=last.
-    unsafe fn radio(&self, first: usize, last: usize, chosen: usize) {
-        CheckMenuRadioItem(
-            self.0,
-            first as u32,
-            last as u32,
-            chosen as u32,
-            MF_BYCOMMAND,
-        );
-    }
-}
-
-unsafe fn build_menu(visible: bool, o: &Options, autostart: bool) -> Menu {
-    let graph = Menu::new();
-    for (i, (_, name)) in LAYOUTS.iter().enumerate() {
-        graph.item(ID_LAYOUT + i, name, false, true);
-    }
-    let layout_i = LAYOUTS
-        .iter()
-        .position(|(l, _)| *l == o.layout)
-        .unwrap_or(0);
-    graph.radio(
-        ID_LAYOUT,
-        ID_LAYOUT + LAYOUTS.len() - 1,
-        ID_LAYOUT + layout_i,
-    );
-    graph.sep();
-    for (i, (_, name)) in STYLES.iter().enumerate() {
-        graph.item(ID_STYLE + i, name, false, true);
-    }
-    let style_i = STYLES.iter().position(|(s, _)| *s == o.style).unwrap_or(0);
-    graph.radio(ID_STYLE, ID_STYLE + STYLES.len() - 1, ID_STYLE + style_i);
-    graph.sep();
-
-    let scale = Menu::new();
-    scale.item(ID_SCALE_AUTO, "Automatic", false, true);
-    for (i, mbps) in SCALES_MBPS.iter().enumerate() {
-        let label = if o.bits {
-            format!("{mbps} Mbps")
-        } else {
-            format!(
-                "{} ({mbps} Mbps line)",
-                graph::fmt_rate(*mbps as f64 * 1e6 / 8.0, false)
-            )
-        };
-        scale.item(ID_SCALE + i, &label, false, true);
-    }
-    let scale_id = SCALES_MBPS
-        .iter()
-        .position(|m| *m == o.scale_mbps)
-        .map(|i| ID_SCALE + i)
-        .unwrap_or(ID_SCALE_AUTO);
-    scale.radio(ID_SCALE_AUTO, ID_SCALE + SCALES_MBPS.len() - 1, scale_id);
-    scale.sep();
-    scale.item(
-        ID_SEPARATE_UP,
-        "Separate automatic scale for upload (two graphs)",
-        o.separate_up_scale,
-        o.layout == options::Layout::Split,
-    );
-    graph.sub("Scale", scale);
-
-    let grid = Menu::new();
-    for (i, (_, name)) in GRID_SECS.iter().enumerate() {
-        grid.item(ID_GRID + i, name, false, true);
-    }
-    let grid_i = GRID_SECS
-        .iter()
-        .position(|(s, _)| *s == o.grid_secs)
-        .unwrap_or(0);
-    grid.radio(ID_GRID, ID_GRID + GRID_SECS.len() - 1, ID_GRID + grid_i);
-    graph.sub("Vertical grid lines", grid);
-    graph.item(ID_SCALE_LABEL, "Show scale label", o.scale_label, true);
-    graph.sep();
-    graph.item(ID_DOWN_COLOR, "Download color…", false, true);
-    graph.item(ID_UP_COLOR, "Upload color…", false, true);
-    graph.item(ID_RESET_COLORS, "Reset colors", false, true);
-
-    let window = Menu::new();
-    let transparency = Menu::new();
-    for pct in (0..=MAX_TRANSPARENCY).step_by(10) {
-        let label = if pct == 0 {
-            "Solid".to_string()
-        } else {
-            format!("{pct}%")
-        };
-        transparency.item(ID_TRANSPARENCY + pct as usize / 10, &label, false, true);
-    }
-    transparency.radio(
-        ID_TRANSPARENCY,
-        ID_TRANSPARENCY + MAX_TRANSPARENCY as usize / 10,
-        ID_TRANSPARENCY + o.transparency as usize / 10,
-    );
-    window.sub("Transparency", transparency);
-    window.item(ID_ON_TOP, "Always on top", o.on_top, true);
-    window.item(
-        ID_CLICK_THROUGH,
-        "Let clicks pass through (needs transparency + on top)",
-        o.click_through,
-        o.click_through_allowed(),
-    );
-    window.sep();
-    let theme = Menu::new();
-    for (i, (_, name)) in THEMES.iter().enumerate() {
-        theme.item(ID_THEME + i, name, false, true);
-    }
-    let theme_i = THEMES.iter().position(|(t, _)| *t == o.theme).unwrap_or(0);
-    theme.radio(ID_THEME, ID_THEME + THEMES.len() - 1, ID_THEME + theme_i);
-    window.sub("Colors", theme);
-    let text = Menu::new();
-    for (i, (_, name)) in TEXT_SIZES.iter().enumerate() {
-        text.item(ID_TEXT + i, name, false, true);
-    }
-    let text_i = TEXT_SIZES
-        .iter()
-        .position(|(p, _)| *p == o.text_pt)
-        .unwrap_or(0);
-    text.radio(ID_TEXT, ID_TEXT + TEXT_SIZES.len() - 1, ID_TEXT + text_i);
-    window.sub("Text size", text);
-    window.sep();
-    window.item(ID_RESET_POSITION, "Move to screen corner", false, true);
-
-    let menu = Menu::new();
-    menu.item(
+unsafe fn build_menu(visible: bool, autostart: bool) -> HMENU {
+    let menu = CreatePopupMenu();
+    let item = |id: usize, text: &str, checked: bool| {
+        let flags = if checked { MF_CHECKED } else { MF_STRING };
+        AppendMenuW(menu, flags, id, wide(text).as_ptr());
+    };
+    item(
         ID_TOGGLE,
         if visible { "Hide graph" } else { "Show graph" },
         false,
-        true,
     );
-    menu.sep();
-    menu.sub("Graph", graph);
-    menu.sub("Window", window);
-    menu.item(ID_BITS, "Show speeds in bits (Mbps)", o.bits, true);
-    menu.item(ID_AUTOSTART, "Start with Windows", autostart, true);
-    menu.sep();
-    menu.item(ID_EXIT, "Exit", false, true);
-    SetMenuDefaultItem(menu.0, ID_TOGGLE as u32, 0);
+    item(ID_SETTINGS, "Settings…", false);
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    item(ID_AUTOSTART, "Start with Windows", autostart);
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    item(ID_EXIT, "Exit", false);
+    SetMenuDefaultItem(menu, ID_TOGGLE as u32, 0);
     menu
-}
-
-/// Applies a menu command that only changes options. Returns false if `cmd` isn't one.
-fn apply_option(o: &mut Options, cmd: usize) -> bool {
-    let in_range = |base: usize, len: usize| (base..base + len).contains(&cmd).then(|| cmd - base);
-    if let Some(i) = in_range(ID_LAYOUT, LAYOUTS.len()) {
-        o.layout = LAYOUTS[i].0;
-    } else if let Some(i) = in_range(ID_STYLE, STYLES.len()) {
-        o.style = STYLES[i].0;
-    } else if cmd == ID_SCALE_AUTO {
-        o.scale_mbps = 0;
-    } else if let Some(i) = in_range(ID_SCALE, SCALES_MBPS.len()) {
-        o.scale_mbps = SCALES_MBPS[i];
-    } else if cmd == ID_SEPARATE_UP {
-        o.separate_up_scale = !o.separate_up_scale;
-    } else if let Some(i) = in_range(ID_GRID, GRID_SECS.len()) {
-        o.grid_secs = GRID_SECS[i].0;
-    } else if cmd == ID_SCALE_LABEL {
-        o.scale_label = !o.scale_label;
-    } else if cmd == ID_RESET_COLORS {
-        o.down_color = options::DEFAULT_DOWN_COLOR;
-        o.up_color = options::DEFAULT_UP_COLOR;
-    } else if let Some(i) = in_range(ID_TRANSPARENCY, MAX_TRANSPARENCY as usize / 10 + 1) {
-        o.transparency = i as u32 * 10;
-    } else if cmd == ID_ON_TOP {
-        o.on_top = !o.on_top;
-    } else if cmd == ID_CLICK_THROUGH {
-        o.click_through = !o.click_through;
-    } else if let Some(i) = in_range(ID_THEME, THEMES.len()) {
-        o.theme = THEMES[i].0;
-    } else if let Some(i) = in_range(ID_TEXT, TEXT_SIZES.len()) {
-        o.text_pt = TEXT_SIZES[i].0;
-    } else if cmd == ID_BITS {
-        o.bits = !o.bits;
-    } else {
-        return false;
-    }
-    true
 }
 
 /// Opens the Windows color picker; returns the chosen color, or None if cancelled.
@@ -559,17 +426,16 @@ unsafe fn pick_color(hwnd: HWND, initial: u32) -> Option<u32> {
 }
 
 unsafe fn show_menu(hwnd: HWND) {
-    let o = opts();
-    let visible = IsWindowVisible(hwnd) != 0;
+    let visible = shell::in_view(hwnd);
     let autostart = settings::autostart_enabled();
-    let menu = build_menu(visible, &o, autostart);
+    let menu = build_menu(visible, autostart);
 
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
     // Needed so the menu closes when the user clicks elsewhere.
     SetForegroundWindow(hwnd);
     let cmd = TrackPopupMenu(
-        menu.0,
+        menu,
         TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
         pt.x,
         pt.y,
@@ -578,49 +444,21 @@ unsafe fn show_menu(hwnd: HWND) {
         null(),
     );
     PostMessageW(hwnd, WM_NULL, 0, 0);
-    DestroyMenu(menu.0);
+    DestroyMenu(menu);
 
-    let cmd = cmd as usize;
-    let mut new = o;
-    match cmd {
-        0 => return,
-        ID_TOGGLE => return toggle_graph(hwnd),
-        ID_AUTOSTART => return settings::set_autostart(!autostart),
+    match cmd as usize {
+        ID_TOGGLE if visible => hide_graph(hwnd),
+        ID_TOGGLE => bring_up(hwnd),
+        ID_SETTINGS => settings_window::open(hwnd),
+        ID_AUTOSTART => {
+            settings::set_autostart(!autostart);
+            settings_window::refresh();
+        }
         ID_EXIT => {
             DestroyWindow(hwnd);
-            return;
         }
-        ID_RESET_POSITION => {
-            let r = default_rect();
-            SetWindowPos(
-                hwnd,
-                null_mut(),
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            save_rect(hwnd);
-            return show_graph(hwnd);
-        }
-        ID_DOWN_COLOR => match pick_color(hwnd, o.down_color) {
-            Some(c) => new.down_color = c,
-            None => return,
-        },
-        ID_UP_COLOR => match pick_color(hwnd, o.up_color) {
-            Some(c) => new.up_color = c,
-            None => return,
-        },
-        _ => {
-            if !apply_option(&mut new, cmd) {
-                return;
-            }
-        }
+        _ => {}
     }
-    with_app(|a| a.opts = new);
-    new.save();
-    apply_window_options(hwnd, &new);
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -688,14 +526,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TRAY => {
             match lparam as u32 {
-                WM_LBUTTONUP => toggle_graph(hwnd),
+                WM_LBUTTONUP => {
+                    if !SKIP_TRAY_UP.swap(false, Ordering::Relaxed) {
+                        tray_click(hwnd);
+                    }
+                }
+                // Double-clicking opens the graph rather than toggling it twice.
+                WM_LBUTTONDBLCLK => {
+                    SKIP_TRAY_UP.store(true, Ordering::Relaxed);
+                    bring_up(hwnd);
+                }
                 WM_RBUTTONUP => show_menu(hwnd),
                 _ => {}
             }
             0
         }
         WM_SHOW_EXISTING => {
-            show_graph(hwnd);
+            bring_up(hwnd);
             0
         }
         WM_CONTEXTMENU => {
@@ -761,6 +608,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
             let icon = with_app(|a| a.tray_icon).unwrap_or(null_mut());
             tray(hwnd, NIM_ADD, icon, "Kaista");
+            if IsWindowVisible(hwnd) != 0 {
+                shell::remove_taskbar_button(hwnd);
+            }
             0
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
