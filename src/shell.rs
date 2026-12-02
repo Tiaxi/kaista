@@ -1,17 +1,14 @@
-//! How the graph window sits in the shell: whether the user can see it, and its taskbar button.
+//! Whether the user can see the graph window.
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
-use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows_sys::Win32::Graphics::Gdi::{IntersectRect, MonitorFromRect, MONITOR_DEFAULTTONULL};
-use windows_sys::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows_sys::Win32::UI::Shell::TaskbarList;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::wide;
@@ -105,39 +102,4 @@ unsafe fn covers(w: HWND, r: &RECT, taskbar_thread: u32) -> bool {
     }
     let mut overlap: RECT = zeroed();
     IntersectRect(&mut overlap, r, &frame(w)) != 0
-}
-
-/// The start of the ITaskbarList COM interface, which windows-sys doesn't define.
-#[repr(C)]
-struct TaskbarListVtbl {
-    _query_interface: usize,
-    _add_ref: usize,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
-    hr_init: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-    _add_tab: usize,
-    delete_tab: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,
-}
-
-const IID_ITASKBARLIST: GUID = GUID::from_u128(0x56fdf342_fd6d_11d0_958a_006097c9a090);
-
-/// Removes the taskbar button of a shown window, so it's in Alt+Tab but not on the taskbar,
-/// where the tray icon already is. Needs COM initialized on this thread.
-pub unsafe fn remove_taskbar_button(hwnd: HWND) {
-    let mut list: *mut *const TaskbarListVtbl = null_mut();
-    let created = CoCreateInstance(
-        &TaskbarList,
-        null_mut(),
-        CLSCTX_INPROC_SERVER,
-        &IID_ITASKBARLIST,
-        &mut list as *mut _ as *mut *mut c_void,
-    ) == 0;
-    if !created || list.is_null() {
-        return;
-    }
-    let this = list as *mut c_void;
-    let vtbl = &**list;
-    if (vtbl.hr_init)(this) == 0 {
-        (vtbl.delete_tab)(this, hwnd);
-    }
-    (vtbl.release)(this);
 }
