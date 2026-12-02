@@ -2,7 +2,7 @@
 
 Windows tray app that shows download and upload speed, with a pop-up graph. Inspired by DU Meter.
 
-![Graph layouts and styles](docs/graph-styles.png)
+![Graph layouts, styles and the per-app view](docs/graph-styles.png)
 
 ## Install
 
@@ -18,6 +18,9 @@ Windows 11 may hide the icon under `^`. Drag it onto the taskbar to keep it visi
 - **Left-click** the tray icon to show or hide the graph. If the graph is covered or on another
   virtual desktop, the click brings it to the front instead. The graph is also in Alt+Tab.
 - Drag the graph to move it and drag its edges to resize it.
+- Click **Apps** in the graph's header to see each app's download and upload speed. Windows only
+  shows per-app traffic to administrators, so click *Restart as administrator* there. To start that way
+  at sign-in, tick *Settings → Start with Windows → As administrator*.
 - **Right-click** the icon or the graph → *Settings* for layout, style, scale, grid, colors,
   transparency, always on top, click-through, theme, text size and units. Changes apply immediately.
 

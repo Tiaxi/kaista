@@ -16,7 +16,8 @@ use crate::options::{
     self, Layout, Options, GRID_SECS, LAYOUTS, MAX_TRANSPARENCY, SCALES_MBPS, STYLES, TEXT_SIZES,
     THEMES,
 };
-use crate::{graph, settings, wide};
+use crate::settings::Autostart;
+use crate::{graph, settings, traffic, wide};
 
 // Must match res/kaista.rc.
 const IDD_SETTINGS: usize = 100;
@@ -39,6 +40,7 @@ const IDC_CLICK_THROUGH: i32 = 1024;
 const IDC_RESET_POSITION: i32 = 1025;
 const IDC_BITS: i32 = 1030;
 const IDC_AUTOSTART: i32 = 1031;
+const IDC_AUTOSTART_ADMIN: i32 = 1032;
 
 thread_local! {
     static DIALOG: Cell<HWND> = const { Cell::new(null_mut()) };
@@ -175,7 +177,13 @@ unsafe fn sync(dlg: HWND, o: &Options) {
     check(IDC_ON_TOP, o.on_top);
     check(IDC_CLICK_THROUGH, o.click_through);
     check(IDC_BITS, o.bits);
-    check(IDC_AUTOSTART, settings::autostart_enabled());
+    let autostart = settings::autostart();
+    let elevated = traffic::is_elevated();
+    check(IDC_AUTOSTART, autostart != Autostart::Off);
+    check(IDC_AUTOSTART_ADMIN, autostart == Autostart::Admin);
+    // Changing the administrator task needs administrator rights.
+    enable(IDC_AUTOSTART, elevated || autostart != Autostart::Admin);
+    enable(IDC_AUTOSTART_ADMIN, elevated && autostart != Autostart::Off);
     enable(IDC_SEPARATE_UP, o.layout == Layout::Split);
     enable(IDC_CLICK_THROUGH, o.click_through_allowed());
     InvalidateRect(GetDlgItem(dlg, IDC_DOWN_SWATCH), null(), 1);
@@ -219,8 +227,16 @@ unsafe fn command(dlg: HWND, id: i32, code: u32) {
             DestroyWindow(dlg);
             return;
         }
-        (IDC_AUTOSTART, BN_CLICKED) => {
-            settings::set_autostart(IsDlgButtonChecked(dlg, id) == BST_CHECKED);
+        (IDC_AUTOSTART | IDC_AUTOSTART_ADMIN, BN_CLICKED) => {
+            let checked = |id| IsDlgButtonChecked(dlg, id) == BST_CHECKED;
+            settings::set_autostart(
+                match (checked(IDC_AUTOSTART), checked(IDC_AUTOSTART_ADMIN)) {
+                    (false, _) => Autostart::Off,
+                    (true, false) => Autostart::On,
+                    (true, true) => Autostart::Admin,
+                },
+            );
+            sync(dlg, &old);
             return;
         }
         (IDC_RESET_POSITION, BN_CLICKED) => {

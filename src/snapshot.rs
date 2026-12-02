@@ -7,6 +7,7 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Graphics::Gdi::*;
 
+use crate::apps::Apps;
 use crate::graph::{self, Sample, View};
 use crate::options::{Layout, Options, Style, Theme};
 
@@ -94,8 +95,13 @@ pub unsafe fn run(file: &str) {
         false,
     ));
 
+    let apps_running = Apps::sample();
+    let apps_admin = Apps::new();
+    let apps_views = [&apps_running, &apps_admin];
+
     let (tw, th, gap, cols) = (320, 130, 8, 3);
-    let rows = variants.len().div_ceil(cols) as i32;
+    let tiles = variants.len() + apps_views.len();
+    let rows = tiles.div_ceil(cols) as i32;
     let (w, h) = (cols as i32 * (tw + gap) + gap, rows * (th + gap) + gap);
 
     let mut bmi: BITMAPINFO = zeroed();
@@ -111,7 +117,13 @@ pub unsafe fn run(file: &str) {
     let old = SelectObject(dc, bmp);
     PatBlt(dc, 0, 0, w, h, WHITENESS);
 
-    for (i, (opts, light)) in variants.iter().enumerate() {
+    let default = Options::default();
+    let apps_tiles = apps_views.iter().map(|a| (&default, false, Some(*a)));
+    let tiles = variants
+        .iter()
+        .map(|(o, l)| (o, *l, None))
+        .chain(apps_tiles);
+    for (i, (opts, light, apps)) in tiles.enumerate() {
         let (col, row) = ((i % cols) as i32, (i / cols) as i32);
         SetViewportOrgEx(
             dc,
@@ -121,9 +133,10 @@ pub unsafe fn run(file: &str) {
         );
         let view = View {
             history: &history,
+            apps,
             ticks,
             opts,
-            light: *light,
+            light,
         };
         graph::draw(dc, tw, th, 96, &view);
     }

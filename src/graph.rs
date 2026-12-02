@@ -7,9 +7,10 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, GetSystemMetrics, HICON, ICONINFO, SM_CXSMICON,
+    CreateIconIndirect, DrawIconEx, GetSystemMetrics, DI_NORMAL, HICON, ICONINFO, SM_CXSMICON,
 };
 
+use crate::apps::{Apps, Status};
 use crate::options::{Layout, Options, Style, BAR_SECONDS};
 use crate::wide;
 
@@ -40,6 +41,8 @@ struct Palette {
     grid: u32,
     axis: u32,
     muted: u32,
+    /// Ordinary text, e.g. app names.
+    fg: u32,
     down: u32,
     up: u32,
     down_fill: u32,
@@ -73,6 +76,7 @@ fn palette(o: &Options, light: bool) -> Palette {
             grid: rgb(226, 229, 233),
             axis: rgb(180, 186, 194),
             muted: rgb(96, 102, 110),
+            fg: rgb(32, 36, 42),
             down,
             up,
             down_fill: mix(down, bg, FILL_STRENGTH),
@@ -89,6 +93,7 @@ fn palette(o: &Options, light: bool) -> Palette {
             grid: rgb(42, 48, 56),
             axis: rgb(78, 86, 96),
             muted: rgb(130, 138, 148),
+            fg: rgb(222, 226, 231),
             down,
             up,
             down_fill: mix(down, bg, FILL_STRENGTH),
@@ -106,6 +111,30 @@ pub fn scale(v: i32, dpi: u32) -> i32 {
 
 fn header_height(dpi: u32, text_pt: u32) -> i32 {
     scale((text_pt as i32 * 22 + 4) / 9, dpi)
+}
+
+/// The "Apps"/"Graph" switch left of the "×", in client coordinates.
+pub fn view_switch_rect(width: i32, dpi: u32, text_pt: u32) -> RECT {
+    let close = close_rect(width, dpi, text_pt);
+    RECT {
+        left: close.left - scale(text_pt as i32 * 5, dpi),
+        right: close.left,
+        ..close
+    }
+}
+
+/// The "Restart as administrator" button of the per-app view, in client coordinates.
+pub fn restart_rect(width: i32, height: i32, dpi: u32, text_pt: u32) -> RECT {
+    let hh = header_height(dpi, text_pt);
+    let bottom = height - scale(4, dpi);
+    let w = (width - scale(16, dpi)).min(scale(text_pt as i32 * 20, dpi));
+    let top = (hh + (bottom - hh) / 2).min(bottom - hh);
+    RECT {
+        left: (width - w) / 2,
+        top,
+        right: (width + w) / 2,
+        bottom: top + hh,
+    }
 }
 
 /// The "×" hide button in the top-right corner, in client coordinates.
@@ -225,6 +254,8 @@ fn scales(visible: &[Sample], o: &Options) -> (f64, f64) {
 
 pub struct View<'a> {
     pub history: &'a VecDeque<Sample>,
+    /// Set to show the per-app list instead of the graph.
+    pub apps: Option<&'a Apps>,
     /// Samples recorded since start; keeps bars and grid lines aligned as the graph scrolls.
     pub ticks: u64,
     pub opts: &'a Options,
@@ -294,6 +325,194 @@ pub unsafe fn draw(dc: HDC, w: i32, h: i32, dpi: u32, v: &View) {
         right: w - pad,
         bottom: (h - pad).max(hh + 2),
     };
+    let scales = match v.apps {
+        Some(apps) => {
+            draw_apps(dc, w, h, dpi, apps, o, &p);
+            None
+        }
+        None => Some(draw_plot(dc, rect, dpi, v, &p)),
+    };
+
+    // Header: current speeds, scale, view switch, hide button.
+    let font = ui_font(dpi, o.text_pt, FW_SEMIBOLD as i32);
+    let old_font = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as _);
+
+    let cur = v.history.back().copied().unwrap_or((0.0, 0.0));
+    let down = utf16(&format!("↓ {}", fmt_rate(cur.0, o.bits)));
+    let up = utf16(&format!("↑ {}", fmt_rate(cur.1, o.bits)));
+    let text_h = extent(dc, &down).cy;
+    let ty = (hh - text_h) / 2;
+
+    let mut x = s(6);
+    text(dc, x, ty, &down, p.down_text);
+    x += extent(dc, &down).cx + s(12);
+    text(dc, x, ty, &up, p.up_text);
+    x += extent(dc, &up).cx + s(12);
+
+    let close = close_rect(w, dpi, o.text_pt);
+    let switch = view_switch_rect(w, dpi, o.text_pt);
+    let switch_label = utf16(if v.apps.is_some() { "Graph" } else { "Apps" });
+    let sx = switch.left + (switch.right - switch.left - extent(dc, &switch_label).cx) / 2;
+    if sx >= x {
+        text(dc, sx, ty, &switch_label, p.muted);
+    }
+    if let (true, Some((scale_down, scale_up))) = (o.scale_label, scales) {
+        let label = utf16(&fmt_rate(scale_down, o.bits));
+        let label_x = switch.left - extent(dc, &label).cx;
+        if label_x >= x {
+            text(dc, label_x, ty, &label, p.muted);
+        }
+        if o.layout == Layout::Split && o.separate_up_scale {
+            // Bottom-left, over the oldest data, on a backing so the bars don't run through it.
+            let label = utf16(&fmt_rate(scale_up, o.bits));
+            let size = extent(dc, &label);
+            let (lx, ly) = (rect.left + s(2), rect.bottom - text_h - s(1));
+            fill(
+                dc,
+                RECT {
+                    left: lx - s(2),
+                    top: ly,
+                    right: lx + size.cx + s(2),
+                    bottom: ly + size.cy,
+                },
+                p.bg,
+            );
+            text(dc, lx, ly, &label, p.muted);
+        }
+    }
+    let cross = utf16("×");
+    let cx = close.left + (close.right - close.left - extent(dc, &cross).cx) / 2;
+    text(dc, cx, ty, &cross, p.muted);
+
+    SelectObject(dc, old_font);
+    DeleteObject(font);
+}
+
+/// The per-app view: one row per app with its download and upload speed.
+unsafe fn draw_apps(dc: HDC, w: i32, h: i32, dpi: u32, apps: &Apps, o: &Options, p: &Palette) {
+    let s = |x: i32| scale(x, dpi);
+    let hh = header_height(dpi, o.text_pt);
+    let body = RECT {
+        left: s(6),
+        top: hh,
+        right: w - s(6),
+        bottom: h - s(4),
+    };
+    let font = ui_font(dpi, o.text_pt, FW_NORMAL as i32);
+    let old_font = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as _);
+
+    let message = |text: &str, r: RECT, color: u32| {
+        let t = utf16(text);
+        let mut r = r;
+        SetTextColor(dc, color);
+        DrawTextW(
+            dc,
+            t.as_ptr(),
+            t.len() as i32,
+            &mut r,
+            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+        );
+    };
+    match apps.status {
+        Status::NeedsAdmin => {
+            let button = restart_rect(w, h, dpi, o.text_pt);
+            let above = RECT {
+                top: body.top + s(4),
+                bottom: button.top - s(4),
+                ..body
+            };
+            message("Per-app speeds need administrator rights.", above, p.muted);
+            let frame = CreateSolidBrush(p.axis);
+            FrameRect(dc, &button, frame);
+            DeleteObject(frame);
+            let label = utf16("Restart as administrator");
+            let mut r = button;
+            SetTextColor(dc, p.fg);
+            DrawTextW(
+                dc,
+                label.as_ptr(),
+                label.len() as i32,
+                &mut r,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+        Status::Failed(err) => {
+            let text = format!("Couldn't start per-app monitoring (Windows error {err}).");
+            message(&text, body, p.muted);
+        }
+        Status::Running if apps.rows.is_empty() => {
+            message("No apps are using the network.", body, p.muted);
+        }
+        Status::Running => {
+            let sample = utf16(&format!("{}  ", fmt_rate(999.9 * 1024.0 * 1024.0, o.bits)));
+            let text_h = extent(dc, &sample).cy;
+            let col_w = extent(dc, &sample).cx;
+            let row_h = text_h + s(4);
+            let icon = s(16);
+            let up_right = body.right;
+            let down_right = up_right - col_w;
+            let name_left = body.left + icon + s(6);
+            let mut y = body.top + s(2);
+            for row in &apps.rows {
+                if y + row_h > body.bottom {
+                    break;
+                }
+                if !row.icon.is_null() {
+                    DrawIconEx(
+                        dc,
+                        body.left,
+                        y + (row_h - icon) / 2,
+                        row.icon,
+                        icon,
+                        icon,
+                        0,
+                        null_mut(),
+                        DI_NORMAL,
+                    );
+                }
+                let ty = y + (row_h - text_h) / 2;
+                let mut name_rect = RECT {
+                    left: name_left,
+                    top: ty,
+                    right: down_right - col_w - s(4),
+                    bottom: ty + text_h,
+                };
+                if name_rect.right > name_rect.left {
+                    let name = utf16(&row.name);
+                    SetTextColor(dc, p.fg);
+                    DrawTextW(
+                        dc,
+                        name.as_ptr(),
+                        name.len() as i32,
+                        &mut name_rect,
+                        DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                    );
+                }
+                for (rate, right, color) in [
+                    (row.down, down_right, p.down_text),
+                    (row.up, up_right, p.up_text),
+                ] {
+                    let (label, color) = if rate > 0.0 {
+                        (utf16(&fmt_rate(rate, o.bits)), color)
+                    } else {
+                        (utf16("–"), p.muted)
+                    };
+                    text(dc, right - extent(dc, &label).cx, ty, &label, color);
+                }
+                y += row_h;
+            }
+        }
+    }
+    SelectObject(dc, old_font);
+    DeleteObject(font);
+}
+
+/// Draws the graph itself into `rect`; returns the (download, upload) full-scale values.
+unsafe fn draw_plot(dc: HDC, rect: RECT, dpi: u32, v: &View, p: &Palette) -> (f64, f64) {
+    let o = v.opts;
+    let s = |x: i32| scale(x, dpi);
     let plot_h = rect.bottom - rect.top;
     let step = s(2).max(1);
     let n = ((rect.right - rect.left) / step + 1).max(1) as usize;
@@ -406,70 +625,7 @@ pub unsafe fn draw(dc: HDC, w: i32, h: i32, dpi: u32, v: &View) {
         }
     }
 
-    // Header: current speeds, scale, hide button.
-    let face = wide("Segoe UI");
-    let font = CreateFontW(
-        -((o.text_pt as i32 * dpi as i32 + 36) / 72),
-        0,
-        0,
-        0,
-        FW_SEMIBOLD as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        ANTIALIASED_QUALITY as u32,
-        (DEFAULT_PITCH | FF_DONTCARE) as u32,
-        face.as_ptr(),
-    );
-    let old_font = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT as _);
-
-    let cur = v.history.back().copied().unwrap_or((0.0, 0.0));
-    let down = utf16(&format!("↓ {}", fmt_rate(cur.0, o.bits)));
-    let up = utf16(&format!("↑ {}", fmt_rate(cur.1, o.bits)));
-    let text_h = extent(dc, &down).cy;
-    let ty = (hh - text_h) / 2;
-
-    let mut x = s(6);
-    text(dc, x, ty, &down, p.down_text);
-    x += extent(dc, &down).cx + s(12);
-    text(dc, x, ty, &up, p.up_text);
-    x += extent(dc, &up).cx + s(12);
-
-    let close = close_rect(w, dpi, o.text_pt);
-    if o.scale_label {
-        let label = utf16(&fmt_rate(scale_down, o.bits));
-        let label_x = close.left - extent(dc, &label).cx;
-        if label_x >= x {
-            text(dc, label_x, ty, &label, p.muted);
-        }
-        if o.layout == Layout::Split && o.separate_up_scale {
-            // Bottom-left, over the oldest data, on a backing so the bars don't run through it.
-            let label = utf16(&fmt_rate(scale_up, o.bits));
-            let size = extent(dc, &label);
-            let (lx, ly) = (rect.left + s(2), rect.bottom - text_h - s(1));
-            fill(
-                dc,
-                RECT {
-                    left: lx - s(2),
-                    top: ly,
-                    right: lx + size.cx + s(2),
-                    bottom: ly + size.cy,
-                },
-                p.bg,
-            );
-            text(dc, lx, ly, &label, p.muted);
-        }
-    }
-    let cross = utf16("×");
-    let cx = close.left + (close.right - close.left - extent(dc, &cross).cx) / 2;
-    text(dc, cx, ty, &cross, p.muted);
-
-    SelectObject(dc, old_font);
-    DeleteObject(font);
+    (scale_down, scale_up)
 }
 
 /// Groups samples into BAR_SECONDS-wide bars aligned to absolute time, averaging each.
@@ -585,6 +741,26 @@ unsafe fn edge(
     Polyline(dc, pts.as_ptr(), pts.len() as i32);
     SelectObject(dc, old);
     DeleteObject(pen);
+}
+
+unsafe fn ui_font(dpi: u32, pt: u32, weight: i32) -> HFONT {
+    let face = wide("Segoe UI");
+    CreateFontW(
+        -((pt as i32 * dpi as i32 + 36) / 72),
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        ANTIALIASED_QUALITY as u32,
+        (DEFAULT_PITCH | FF_DONTCARE) as u32,
+        face.as_ptr(),
+    )
 }
 
 unsafe fn text(dc: HDC, x: i32, y: i32, s: &[u16], color: u32) {
