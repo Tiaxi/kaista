@@ -1,6 +1,6 @@
 [package]
 name = "kaista"
-version = "0.1.0-beta.2"
+version = "0.1.0-beta.3"
 edition = "2021"
 description = "Tray bandwidth meter for Windows with a pop-up download/upload graph"
 license = "MIT"
